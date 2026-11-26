@@ -77,7 +77,7 @@ variable "pre_close_minutes" {
 }
 
 variable "notify_email" {
-  description = "Email that gets an SNS message for every order and failure (confirm the subscription email); empty = no notifications"
+  description = "Email that gets an SNS message for every order, failure and alarm (confirm the subscription email); empty = no notifications"
   type        = string
   default     = ""
 }

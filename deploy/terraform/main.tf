@@ -60,7 +60,7 @@ resource "aws_iam_role_policy" "notify" {
 
 resource "aws_cloudwatch_log_group" "lambda" {
   name              = "/aws/lambda/${var.name}"
-  retention_in_days = 90
+  retention_in_days = 7
 }
 
 resource "aws_lambda_function" "executor" {
@@ -151,4 +151,80 @@ resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.notify[0].arn
   protocol  = "email"
   endpoint  = var.notify_email
+}
+
+# ───── Alarms: failures the handler can't report itself (timeouts, out of memory, crashes at start-up,
+# throttles) and runs that never happened. They email the notify topic; without notify_email they only show
+# in the CloudWatch console.
+locals {
+  alarm_actions = aws_sns_topic.notify[*].arn
+}
+
+resource "aws_cloudwatch_metric_alarm" "errors" {
+  alarm_name          = "${var.name}-errors"
+  alarm_description   = "The executor Lambda failed (exception, timeout, out of memory or crash); see the log group /aws/lambda/${var.name}"
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = aws_lambda_function.executor.function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+}
+
+resource "aws_cloudwatch_metric_alarm" "throttles" {
+  alarm_name          = "${var.name}-throttles"
+  alarm_description   = "An executor run was throttled and did not run (runs are not retried)"
+  namespace           = "AWS/Lambda"
+  metric_name         = "Throttles"
+  dimensions          = { FunctionName = aws_lambda_function.executor.function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+}
+
+# No invocation in a full market hour. CloudWatch time functions are UTC, so the check covers 14:00-19:59 UTC
+# on weekdays, which is inside the 9:00-15:45 New York schedule in both summer and winter time (holidays
+# included: the schedule still runs then). Hours outside it count as 1. Two hours in a row must be empty,
+# because the current hour is still partial when the alarm looks at it. Off while the schedule is paused.
+resource "aws_cloudwatch_metric_alarm" "missed_runs" {
+  alarm_name          = "${var.name}-missed-runs"
+  alarm_description   = "The executor did not run for a whole market hour: check the schedule ${var.name} and the function"
+  evaluation_periods  = 2
+  datapoints_to_alarm = 2
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  actions_enabled     = var.enabled
+  alarm_actions       = local.alarm_actions
+
+  metric_query {
+    id = "invocations"
+    metric {
+      namespace   = "AWS/Lambda"
+      metric_name = "Invocations"
+      dimensions  = { FunctionName = aws_lambda_function.executor.function_name }
+      stat        = "Sum"
+      period      = 3600
+    }
+  }
+
+  metric_query {
+    id         = "filled"
+    expression = "FILL(invocations, 0)"
+  }
+
+  metric_query {
+    id          = "market_hours"
+    expression  = "IF(DAY(filled) <= 5 AND HOUR(filled) >= 14 AND HOUR(filled) <= 19, filled, 1)"
+    label       = "Invocations in market hours"
+    return_data = true
+  }
 }
