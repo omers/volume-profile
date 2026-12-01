@@ -59,6 +59,8 @@ class FakeBroker:
         held = sum(b.qty for b in self.book if b.active and b.symbol == sym and b.side == "sell")
         if side == "sell" and qty + held > self.pos.get(sym, 0) + 1e-9:
             return self._add(x.Order(str(self.n), cid, sym, side, qty, 0, None, "rejected", "market"))
+        if side == "buy" and any(b.active and b.symbol == sym and b.side == "sell" for b in self.book):
+            raise RuntimeError("potential wash trade detected. use complex orders")   # Alpaca 40310000
         if side == "buy" and qty * p > self._cash + 1e-6:
             return self._add(x.Order(str(self.n), cid, sym, side, qty, 0, None, "rejected", "market"))
         self.pos[sym] = self.pos.get(sym, 0) + sgn * qty
@@ -91,10 +93,17 @@ def main(path: str) -> None:
     st = x.Settings(start=datetime(2026, 1, 1), dry_run=False, paper=True, min_t1_pct=0.0)
     br = FakeBroker()
     actions = 0
+    orphaned = False
     for i in range(30, len(bars)):
         day = bars[i].time
         br.spy = bars[i].close
         br.trigger_stops({"SSO": bars[i].low / 10, "SDS": 10_000 / bars[i].high})
+        if not orphaned and br.positions():
+            # the position is sold by hand in Alpaca, leaving its GTC stop behind: the next buy must not hit a wash-trade rejection
+            sym, q = next(iter(br.positions().items()))
+            br.pos[sym] = 0
+            br._cash += q * br.px(sym)
+            orphaned = True
         for hour, pre in ((11, False), (15, True)):
             br.now = datetime(day.year, day.month, day.day, hour + 5, 45, tzinfo=timezone.utc)
             br.close_at = br.now + timedelta(minutes=15 if pre else 300)
@@ -104,10 +113,12 @@ def main(path: str) -> None:
             assert len(held) <= 1, f"holding both ETFs on {day:%Y-%m-%d}: {held}"
             assert all(q > 0 for q in held.values())
             assert br.cash() >= -1e-6, "negative cash"
+            assert all(o.symbol in held for o in br.book if o.active and o.type == "stop"), "orphan stop left without a position"
             for a in out["actions"]:
                 print(f"{day:%Y-%m-%d} {'pre-close' if pre else 'midday   '}  {a}")
     entries = [o for o in br.book if x.Plan.parse(o.cid)]
     assert entries, "no entry order in the whole replay"
+    assert not orphaned or any(o.status == "canceled" and o.type == "stop" for o in br.book), "orphan stop was not canceled"
     assert all(len(o.cid) <= 128 for o in br.book)
     print(f"OK: {len(entries)} entries, {actions} actions, final cash {br.cash():.2f}, holding {br.positions()}")
 

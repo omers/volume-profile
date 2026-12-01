@@ -403,6 +403,12 @@ def run(broker, load_bars: Callable[[], List[m.Bar]], st: Settings, assume_open:
         r.ensure_stop(sym, p, o.avg)
         managed[sym] = (p, o)
 
+    # ── A GTC stop whose position is gone (sold by hand, or a fill the run never saw) would make Alpaca reject
+    #    the next buy of that ETF as a wash trade ("opposite side market/stop order exists"): cancel it
+    for sym in ETF.values():
+        if sym not in held and not st.dry_run:
+            r.cancel_all(sym, only_stops=True)
+
     # ── Entry: today's live signal (pullbacks on any run, Value Area rules just before the close),
     #    else the latest closed-bar signal that is still open (late entry)
     cand: Optional[Plan] = None
