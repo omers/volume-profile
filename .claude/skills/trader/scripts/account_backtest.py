@@ -2,14 +2,19 @@
 
 On every bar after the anchor (plus a warm-up) the model is run on the bars up to that close only and
 the live signal is taken (point-in-time, like walk_forward.py). Trades follow HOWTO and deploy/executor.py:
-all in (whole shares), BUY -> SSO, SELL -> SDS; exits decided on SPY: hard stop on a touch (at the open
-if it gapped past), half sold at T1, the rest at T2, the stop on a daily close, and the time stop
+all in (whole shares), BUY -> SSO, SELL -> SDS. The hard stop works as in the executor, two ways: a
+resting stop order on the ETF at etf_stop_price (from the ETF fill and SPY at entry), filled at that
+price or at the ETF's open if it gapped past, and a market sell when SPY's bar touches the hard stop
+(the executor's 15-minute check; --etf-hard-only leaves this out). The other exits are decided on SPY:
+half sold at T1, the rest at T2, the stop on a daily close, and the time stop
 (t1_within(t1_bars, 0.8) at the signal, only while T1 isn't hit); a same-direction signal is ignored,
 an opposite one flips at its entry; a signal whose T1 is less than 1% away is skipped.
 
 Fills use the ETF's real daily bars: its open or close when the SPY price is the open or close, otherwise
-the SPY level mapped to the ETF at 2x the move from the previous close (approximate: daily reset).
-No slippage or commission. With --csv the ETF bars are synthesized from SPY at 2x daily.
+the SPY level mapped to the ETF at 2x the move from the previous close (approximate: daily reset), kept
+inside the ETF's range for the day. No slippage or commission. Days where SPY's high or low is more than
+0.5% beyond what both SSO and SDS imply are listed at the end: those SPY prints are suspect, and they
+can trigger the SPY-side hard stop and change the profile. With --csv the ETF bars are synthesized from SPY at 2x daily.
 
     uv run python .claude/skills/trader/scripts/account_backtest.py SPY
     uv run python .claude/skills/trader/scripts/account_backtest.py SPY --start 2026-03-30 --cash 10000
@@ -50,6 +55,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--cash", type=float, default=10000.0)
     ap.add_argument("--warmup", type=int, default=20, help="bars after the anchor before signals count (the profile needs some)")
     ap.add_argument("--csv", help="SPY bars from a CSV; the ETF bars are then synthesized at 2x daily")
+    ap.add_argument("--etf-hard-only", action="store_true",
+                    help="hard stop only as the ETF stop order (no market sell on a SPY touch)")
     ap.add_argument("--refresh", action="store_true", help="ignore the Yahoo cache and download everything again")
     a = ap.parse_args(argv)
 
@@ -74,7 +81,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         if kind == "close":
             return e[day].close
         pe, ps = e[spy[i - 1].time.date()].close, spy[i - 1].close
-        return pe * (1 + LEVERAGE * d * (spy_px / ps - 1))
+        return min(max(pe * (1 + LEVERAGE * d * (spy_px / ps - 1)), e[day].low), e[day].high)
 
     cash, pos, log = a.cash, None, []
 
@@ -87,14 +94,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         b = spy[i]
         if pos and i > pos["i"]:                       # exits of the held position on this bar
             d, p = pos["d"], pos
-            gap_hard = (b.open <= p["hard"]) if d == 1 else (b.open >= p["hard"])
-            hard_hit = (b.low <= p["hard"]) if d == 1 else (b.high >= p["hard"])
+            eb = etf[d][b.time.date()]
+            spy_gap = (b.open <= p["hard"]) if d == 1 else (b.open >= p["hard"])
+            spy_hit = (b.low <= p["hard"]) if d == 1 else (b.high >= p["hard"])
             close_stop = (b.close < p["stop"]) if d == 1 else (b.close > p["stop"])
-            if gap_hard:
-                sell(i, p["qty"], etf_px(d, i, b.open, "open"), "hard stop (gap)")
+            if eb.open <= p["etf_stop"]:
+                sell(i, p["qty"], eb.open, f"{name[d]} stop order {p['etf_stop']:.2f} (gap, at the open)")
                 pos = None
-            elif hard_hit:
-                sell(i, p["qty"], etf_px(d, i, p["hard"]), f"hard stop {p['hard']:.2f}")
+            elif eb.low <= p["etf_stop"]:
+                sell(i, p["qty"], p["etf_stop"], f"{name[d]} stop order {p['etf_stop']:.2f}")
+                pos = None
+            elif not a.etf_hard_only and spy_gap:
+                sell(i, p["qty"], eb.open, f"SPY opened beyond hard stop {p['hard']:.2f}")
+                pos = None
+            elif not a.etf_hard_only and spy_hit:
+                sell(i, p["qty"], etf_px(d, i, p["hard"]), f"SPY touched hard stop {p['hard']:.2f} (market sell)")
                 pos = None
             else:
                 if not p["t1hit"] and ((b.high >= p["t1"]) if d == 1 else (b.low <= p["t1"])):
@@ -131,11 +145,12 @@ def main(argv: Optional[List[str]] = None) -> None:
         qty = math.floor(cash / fill)
         cash -= qty * fill
         hard = e + (r.live_stop - e) * cfg.hard_mult
-        pos = dict(d=d, i=i, qty=qty, fill=fill, t1=r.live_t1, t2=r.live_t2, stop=r.live_stop, hard=hard,
+        etf_stop = round(fill * (1 + LEVERAGE * d * (hard - e) / e), 2)   # deploy/executor.py etf_stop_price
+        pos = dict(d=d, i=i, qty=qty, fill=fill, t1=r.live_t1, t2=r.live_t2, stop=r.live_stop, hard=hard, etf_stop=etf_stop,
                    k=t1_within(r.t1_bars, 0.8) or 0, t1hit=False)
         log.append((b.time.date(), f"BUY {qty} {name[d]} @ {fill:.2f}",
                     sig + f" | T1 {r.live_t1:.2f} T2 {r.live_t2:.2f} stop {r.live_stop:.2f} hard {hard:.2f} "
-                    f"time stop {pos['k'] or '-'}", 0.0))
+                    f"time stop {pos['k'] or '-'} | {name[d]} stop order {etf_stop:.2f}", 0.0))
 
     last, first = spy[-1], spy[idx[0]]
     print(f"{a.ticker} account backtest from {first.time.date()} to {last.time.date()}, "
@@ -153,6 +168,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     print(f"Buy & hold {a.ticker} {(last.close / first.open - 1) * 100:+.2f}%,  {ETF_BUY} "
           f"{(so[last.time.date()].close / so[first.time.date()].open - 1) * 100:+.2f}%  (from the first open)")
     print("Fills off the open/close are approximate (2x from the previous close); no slippage or commission.")
+    bad = []
+    for j in idx[1:]:
+        b, pb = spy[j], spy[j - 1]
+        day, pday = b.time.date(), pb.time.date()
+        if any(day not in etf[k] or pday not in etf[k] for k in (1, -1)):
+            continue
+        for what, x in (("low", b.low), ("high", b.high)):
+            imp = []
+            for k in (1, -1):
+                eb, ep = etf[k][day], etf[k][pday].close
+                ex = (eb.low if what == "low" else eb.high) if k == 1 else (eb.high if what == "low" else eb.low)
+                imp.append(pb.close * (1 + (ex / ep - 1) / (LEVERAGE * k)))
+            if all(abs(x / y - 1) > 0.005 for y in imp):
+                bad.append(f"  {day} {a.ticker} {what} {x:.2f}: {ETF_BUY} implies {imp[0]:.2f}, {ETF_SELL} {imp[1]:.2f}")
+    if bad:
+        print(f"\nSuspect {a.ticker} prints (beyond what both ETFs imply by > 0.5%):")
+        print("\n".join(bad))
 
 
 if __name__ == "__main__":
